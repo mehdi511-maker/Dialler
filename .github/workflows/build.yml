@@ -1,229 +1,162 @@
-name: Build APK
+name: build
 
+# HOW TO USE
+#   1. This file must be in the repository as  .github/workflows/build.yml
+#   2. Upload DaftarcheTelefon_DepoYazd_Source.zip to the ROOT of the repository (nothing else is needed).
+#   3. Actions -> build -> Run workflow (it also runs on every push).
+#   4. Download the artifact "DaftarcheTelefon_DepoYazd_All" from the finished run. It contains:
+#        DaftarcheTelefon_DepoYazd_Setup_x86.exe       installer, 32-bit (Windows XP SP3 and newer, also runs on 64-bit Windows)
+#        DaftarcheTelefon_DepoYazd_Setup_x64.exe       installer, 64-bit (Windows Vista/7 64-bit and newer)
+#        DaftarcheTelefon_DepoYazd_Portable_x86.zip    portable, 32-bit (no installation, data stays in its own folder)
+#        DaftarcheTelefon_DepoYazd_Portable_x64.zip    portable, 64-bit
+#        DaftarcheTelefon_DepoYazd_Source.zip, test / compatibility / build reports
 on:
   push:
-    branches: [main, master]
   workflow_dispatch:
 
 jobs:
-  apk:
-    runs-on: ubuntu-latest
+  build:
+    name: build ${{ matrix.arch }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            profile: xp
+          - arch: x64
+            profile: win7
     env:
-      LANG: C.UTF-8
-      LC_ALL: C.UTF-8
+      APP_VERSION: '1.0.0'
+      ARCH: ${{ matrix.arch }}
+      PROFILE: ${{ matrix.profile }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Unzip project if music_app.zip exists
+      - name: 1) Find and extract the source ZIP
+        shell: pwsh
         run: |
-          set -euo pipefail
-          if [ -f music_app.zip ]; then
-            rm -rf _unzip
-            mkdir -p _unzip
-            unzip -q -o music_app.zip -d _unzip
-            if [ -f _unzip/pubspec.yaml ]; then
-              shopt -s dotglob
-              mv _unzip/* .
-              shopt -u dotglob
-            else
-              only=$(find _unzip -mindepth 1 -maxdepth 1 -type d | head -n 1)
-              test -n "${only}" || { echo "zip layout not recognized"; exit 1; }
-              shopt -s dotglob
-              mv "$only"/* .
-              shopt -u dotglob
-            fi
-            rm -rf _unzip
-          fi
-          test -f pubspec.yaml || { echo "pubspec.yaml missing"; exit 1; }
-          test -f lib/main.dart || { echo "lib/main.dart missing"; exit 1; }
+          $zip = Get-ChildItem -Path . -Filter 'DaftarcheTelefon_DepoYazd_Source*.zip' -File | Select-Object -First 1
+          if (-not $zip) { $zip = Get-ChildItem -Path . -Filter '*.zip' -File | Where-Object { $_.Name -like '*Source*' } | Select-Object -First 1 }
+          New-Item -ItemType Directory -Force -Path work | Out-Null
+          if ($zip) {
+            Write-Host "Source ZIP: $($zip.Name)"
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath work -Force
+            # tolerate a ZIP that has one extra top-level folder
+            $items = Get-ChildItem work
+            if (($items.Count -eq 1) -and $items[0].PSIsContainer -and -not (Test-Path 'work/src')) {
+              $inner = $items[0].FullName
+              Get-ChildItem $inner -Force | Move-Item -Destination work -Force
+              Remove-Item $inner -Recurse -Force
+            }
+          } elseif (Test-Path 'src') {
+            Write-Host 'No source ZIP found: using the files committed in the repository.'
+            Copy-Item -Path src, assets, installer, tools, docs, README_FA.md -Destination work -Recurse -Force
+          } else { throw 'No DaftarcheTelefon_DepoYazd_Source.zip in the repository root and no src folder.' }
+          if (-not (Test-Path 'work/src/DepoPhonebook.App/DepoPhonebook.App.csproj')) { throw 'Unexpected ZIP layout: src/DepoPhonebook.App is missing.' }
 
-      - name: Java 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-dotnet@v4
         with:
-          distribution: temurin
-          java-version: "17"
+          dotnet-version: '8.0.x'
 
-      - name: Flutter stable
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
+      - name: 2) Tools for the compatibility checks
+        shell: pwsh
+        run: python -m pip install --quiet pefile dnfile
 
-      - name: flutter create
+      - name: 3) System.Data.SQLite for ${{ matrix.arch }} (first version that passes the static check)
+        shell: pwsh
+        working-directory: work
+        run: ./tools/fetch-sqlite.ps1 -Arch $env:ARCH -Out sqlite
+
+      - name: 4) Build ${{ matrix.arch }} (.NET Framework 3.5 reference assemblies, C# 3)
+        shell: pwsh
+        working-directory: work
+        run: dotnet build src/DepoPhonebook.App/DepoPhonebook.App.csproj -c Release -o out/app "-p:PlatformTarget=$env:ARCH"
+
+      - name: 5) Automated tests (real System.Data.SQLite on Windows, 32-bit job only)
+        if: matrix.arch == 'x86'
+        shell: pwsh
+        working-directory: work
         run: |
-          set -euo pipefail
-          flutter --version
-          mkdir -p "$RUNNER_TEMP/keep"
-          cp pubspec.yaml "$RUNNER_TEMP/keep/pubspec.yaml"
-          cp README.md "$RUNNER_TEMP/keep/README.md"
-          rm -rf "$RUNNER_TEMP/keep/lib"
-          cp -a lib "$RUNNER_TEMP/keep/lib"
-          if [ -d assets ]; then
-            rm -rf "$RUNNER_TEMP/keep/assets"
-            cp -a assets "$RUNNER_TEMP/keep/assets"
-          fi
-          flutter create --platforms=android --org ir.mehdi511 --project-name music_player .
-          cp "$RUNNER_TEMP/keep/pubspec.yaml" pubspec.yaml
-          cp "$RUNNER_TEMP/keep/README.md" README.md
-          rm -rf lib
-          cp -a "$RUNNER_TEMP/keep/lib" lib
-          if [ -d "$RUNNER_TEMP/keep/assets" ]; then
-            rm -rf assets
-            cp -a "$RUNNER_TEMP/keep/assets" assets
-          fi
-          test -f lib/main.dart
-          test -f android/app/src/main/AndroidManifest.xml
+          dotnet run --project src/DepoPhonebook.Tests/DepoPhonebook.Tests.csproj -c Release 2>&1 | Tee-Object -FilePath test-report.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Automated tests failed - see test-report.txt' }
 
-      - name: Apply applicationId
+      - name: 6) Stage files and build the Portable ZIP
+        shell: pwsh
+        working-directory: work
         run: |
-          set -euo pipefail
-          if [ -f android/app/build.gradle.kts ]; then
-            sed -i -E 's/^([[:space:]]*)applicationId[[:space:]]*=[[:space:]]*"[^"]+"/\1applicationId = "ir.mehdi511.app"/' android/app/build.gradle.kts
-            grep -q 'applicationId = "ir.mehdi511.app"' android/app/build.gradle.kts || { echo "applicationId not applied"; exit 1; }
-            echo "---- applicationId ----"
-            grep -n 'applicationId' android/app/build.gradle.kts
-            echo "---- namespace ----"
-            grep -n 'namespace' android/app/build.gradle.kts || true
-            if grep -q 'namespace = "ir.mehdi511.app"' android/app/build.gradle.kts; then
-              echo "namespace was changed; refusing"
-              exit 1
-            fi
-          elif [ -f android/app/build.gradle ]; then
-            sed -i -E 's/^([[:space:]]*)applicationId[[:space:]]+"[^"]+"/\1applicationId "ir.mehdi511.app"/' android/app/build.gradle
-            grep -q 'applicationId "ir.mehdi511.app"' android/app/build.gradle || { echo "applicationId not applied"; exit 1; }
-            echo "---- applicationId ----"
-            grep -n 'applicationId' android/app/build.gradle
-          else
-            echo "build.gradle missing"
-            exit 1
-          fi
+          New-Item -ItemType Directory -Force -Path stage, dist | Out-Null
+          Get-ChildItem out/app -Exclude '*.pdb','*.xml' | Copy-Item -Destination stage -Recurse -Force
+          Copy-Item sqlite/* stage -Recurse -Force
+          Copy-Item README_FA.md stage -Force
+          if (Test-Path docs) { New-Item -ItemType Directory -Force -Path stage/docs | Out-Null; Copy-Item docs/* stage/docs -Recurse -Force }
+          # Portable: its own folder; the marker file makes the database and backups live in "Data" next to the program
+          $name = "DaftarcheTelefon_DepoYazd_Portable_$env:ARCH"
+          $p = "portable/$name"
+          New-Item -ItemType Directory -Force -Path $p | Out-Null
+          Copy-Item stage/* $p -Recurse -Force
+          Set-Content -Path "$p/portable.flag" -Value 'portable' -Encoding ASCII
+          Compress-Archive -Path $p -DestinationPath "dist/$name.zip" -Force
 
-      - name: Apply android label
+      - name: 7) Static compatibility check of everything shipped (profile ${{ matrix.profile }})
+        shell: pwsh
+        working-directory: work
         run: |
-          set -euo pipefail
-          M=android/app/src/main/AndroidManifest.xml
-          sed -i 's/android:label="[^"]*"/android:label="موزیک پلیر"/' "$M"
-          grep -q 'android:label="موزیک پلیر"' "$M" || { echo "label not applied"; exit 1; }
-          echo "android:label=$(grep -o 'android:label="[^"]*"' "$M" | head -n 1)"
+          python tools/check_xp_compat.py stage --profile $env:PROFILE --report "dist/compat-report-$env:ARCH.txt"
+          if ($LASTEXITCODE -ne 0) { throw "Static compatibility check found problems - see dist/compat-report-$env:ARCH.txt" }
 
-      - name: Apply permissions
+      - name: 8) Installer (Inno Setup 5.6.1, Unicode) for ${{ matrix.arch }}
+        shell: pwsh
+        working-directory: work
         run: |
-          set -euo pipefail
-          M=android/app/src/main/AndroidManifest.xml
-          ensure() {
-            local needle="$1"
-            local marker="$2"
-            local xml="$3"
-            if grep -q "$needle" "$M"; then
-              echo "exists $needle"
-            else
-              sed -i "0,/<manifest[^>]*>/s//&\\n    <!--${marker}-->/" "$M"
-              sed -i "s#<!--${marker}-->#${xml}#" "$M"
-            fi
-            grep -q "$needle" "$M" || { echo "not applied: $needle"; exit 1; }
+          choco install innosetup --version=5.6.1 -y --no-progress
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 5\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw 'ISCC.exe not found' }
+          $iscArgs = @("/DStageDir=$((Resolve-Path stage).Path)", "/DAppVersion=$env:APP_VERSION")
+          if ($env:ARCH -eq 'x64') { $iscArgs += '/DArch64' }
+          & $iscc @iscArgs installer/setup.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
+          $setup = "dist/DaftarcheTelefon_DepoYazd_Setup_$env:ARCH.exe"
+          if (-not (Test-Path $setup)) { throw "$setup was not produced" }
+          # the Inno stub is a 32-bit program in both cases, so it must pass the XP rules
+          python tools/check_xp_compat.py $setup --profile xp --report "dist/compat-setup-report-$env:ARCH.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Setup.exe failed the static check' }
+
+      - name: 9) Source ZIP (32-bit job only) and build information
+        shell: pwsh
+        working-directory: work
+        run: |
+          Copy-Item sqlite/sqlite-version.txt "dist/sqlite-version-$env:ARCH.txt" -Force
+          if ($env:ARCH -eq 'x86') {
+            Copy-Item test-report.txt dist -Force
+            # source ZIP with the project files directly in the archive root (no extra folder)
+            $items = Get-ChildItem -Path . -Force | Where-Object { $_.Name -in 'src','installer','assets','docs','tools','.github','README_FA.md','.gitignore' }
+            Compress-Archive -Path $items.FullName -DestinationPath 'dist/DaftarcheTelefon_DepoYazd_Source.zip' -Force
           }
-          ensure 'android.permission.INTERNET"' PERM_INTERNET '<uses-permission android:name="android.permission.INTERNET"/>'
-          ensure 'android.permission.READ_MEDIA_AUDIO"' PERM_AUDIO '<uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>'
-          ensure 'android.permission.READ_EXTERNAL_STORAGE"' PERM_STORAGE '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>'
-          ensure 'android.permission.BLUETOOTH_CONNECT"' PERM_BT_CONNECT '<uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>'
-          ensure 'android.permission.WAKE_LOCK"' PERM_WAKE '<uses-permission android:name="android.permission.WAKE_LOCK"/>'
-          ensure 'android.permission.BLUETOOTH"' PERM_BT '<uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>'
-          echo "---- permissions ----"
-          grep 'uses-permission' "$M"
+          $info = @("Built $(Get-Date -Format s)", "Architecture $env:ARCH (check profile $env:PROFILE)", "Commit $env:GITHUB_SHA", "dotnet $(dotnet --version)", (Get-Content sqlite/sqlite-version.txt))
+          Get-FileHash (Get-ChildItem dist -File | Where-Object { $_.Extension -in '.zip','.exe' }).FullName -Algorithm SHA256 | ForEach-Object { $info += "$($_.Hash)  $(Split-Path $_.Path -Leaf)" }
+          $info | Set-Content "dist/build-info-$env:ARCH.txt" -Encoding UTF8
 
-      - name: Copy icon and native bridge
-        run: |
-          set -euo pipefail
-          RES=android/app/src/main/res
-          mkdir -p "$RES"
-          cp -a android_res/. "$RES/"
-          test -f "$RES/mipmap-hdpi/ic_launcher.png" || { echo "icon missing"; exit 1; }
-          test -f "$RES/mipmap-xxxhdpi/ic_launcher.png" || { echo "xxxhdpi icon missing"; exit 1; }
-          test -f "$RES/mipmap-anydpi-v26/ic_launcher.xml" || { echo "adaptive icon missing"; exit 1; }
-          grep -q 'ic_launcher_background' "$RES/mipmap-anydpi-v26/ic_launcher.xml" || { echo "adaptive background missing"; exit 1; }
-          test -f "$RES/drawable-xxxhdpi/ic_launcher_foreground.png" || { echo "foreground missing"; exit 1; }
-          SRC=$(find android/app/src/main/kotlin -name MainActivity.kt | head -n 1)
-          test -n "$SRC" || { echo "MainActivity missing"; exit 1; }
-          cp android_native/MainActivity.kt "$SRC"
-          REL="${SRC#android/app/src/main/kotlin/}"
-          DIR=$(dirname "$REL")
-          PKG=$(echo "$DIR" | tr '/' '.')
-          sed -i "s/^package .*/package ${PKG}/" "$SRC"
-          grep -q "^package ${PKG}$" "$SRC" || { echo "package not applied"; exit 1; }
-          echo "MainActivity package=${PKG}"
-          WSRC="$(dirname "$SRC")/MusicWidgetProvider.kt"
-          cp android_native/MusicWidgetProvider.kt "$WSRC"
-          sed -i "s/^package .*/package ${PKG}/" "$WSRC"
-          grep -q "^package ${PKG}$" "$WSRC" || { echo "widget package not applied"; exit 1; }
-          echo "MusicWidgetProvider package=${PKG}"
-
-      - name: Register widget receiver
-        run: |
-          set -euo pipefail
-          M=android/app/src/main/AndroidManifest.xml
-          test -f android/app/src/main/res/xml/music_widget_info.xml || { echo "widget info missing"; exit 1; }
-          test -f android/app/src/main/res/layout/music_widget.xml || { echo "widget layout missing"; exit 1; }
-          if ! grep -q 'MusicWidgetProvider' "$M"; then
-            python3 - "$M" <<'PY'
-          import sys
-          path = sys.argv[1]
-          text = open(path, encoding="utf-8").read()
-          block = (
-              '    <receiver android:name=".MusicWidgetProvider" android:exported="false">\n'
-              '        <intent-filter>\n'
-              '            <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>\n'
-              '        </intent-filter>\n'
-              '        <meta-data android:name="android.appwidget.provider" android:resource="@xml/music_widget_info"/>\n'
-              '    </receiver>\n'
-          )
-          index = text.rindex("</application>")
-          open(path, "w", encoding="utf-8").write(text[:index] + block + text[index:])
-          PY
-          fi
-          grep -q 'MusicWidgetProvider' "$M" || { echo "receiver not registered"; exit 1; }
-          grep -n -A6 'MusicWidgetProvider' "$M"
-
-      - name: pub get
-        run: flutter pub get
-
-      - name: Build release APK
-        run: flutter build apk --release
-
-      - name: Sign APK
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          APK=$(ls build/app/outputs/flutter-apk/*.apk | head -n 1)
-          echo "APK=$APK"
-          if [ -z "${KEYSTORE_BASE64:-}" ]; then
-            echo "KEYSTORE_BASE64 is empty. Keeping the debug-signed release APK."
-            exit 0
-          fi
-          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          test -n "$SDK" || { echo "Android SDK not found"; exit 1; }
-          BT=$(find "$SDK/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
-          echo "build-tools=$BT"
-          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
-          ALIGNED="$RUNNER_TEMP/aligned.apk"
-          "$BT/zipalign" -p -f 4 "$APK" "$ALIGNED"
-          "$BT/apksigner" sign \
-            --ks "$RUNNER_TEMP/release.keystore" \
-            --ks-pass "pass:${KEYSTORE_PASSWORD}" \
-            --key-pass "pass:${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" \
-            --ks-key-alias "$KEY_ALIAS" \
-            --out "$APK" \
-            "$ALIGNED"
-          "$BT/apksigner" verify "$APK"
-          echo "Signed with release keystore."
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: music-player-apk
-          path: build/app/outputs/flutter-apk/*.apk
+          name: DaftarcheTelefon_DepoYazd_${{ matrix.arch }}
+          path: work/dist/*
+          if-no-files-found: error
+
+  bundle:
+    name: collect everything in one download
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: DaftarcheTelefon_DepoYazd_*
+          merge-multiple: true
+          path: all
+      - name: List
+        run: ls -la all
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DaftarcheTelefon_DepoYazd_All
+          path: all/*
           if-no-files-found: error
