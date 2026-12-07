@@ -112,9 +112,21 @@ jobs:
         shell: pwsh
         working-directory: work
         run: |
-          choco install innosetup --version=5.6.1 -y --no-progress
+          # Force Inno Setup 5.6.1 even if a newer version is already present on the runner
+          # (Windows-latest currently ships / has choco package of Inno 6.x).
+          choco install innosetup --version=5.6.1 -y --force --allow-downgrade --no-progress
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 5\ISCC.exe"
-          if (-not (Test-Path $iscc)) { throw 'ISCC.exe not found' }
+          if (-not (Test-Path $iscc)) {
+            # fallback locations just in case
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 5\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 5\ISCC.exe",
+              "C:\Program Files (x86)\Inno Setup 5\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc -or -not (Test-Path $iscc)) { throw 'ISCC.exe not found after installing Inno Setup 5.6.1' }
+          Write-Host "Using ISCC: $iscc"
           $iscArgs = @("/DStageDir=$((Resolve-Path stage).Path)", "/DAppVersion=$env:APP_VERSION")
           if ($env:ARCH -eq 'x64') { $iscArgs += '/DArch64' }
           & $iscc @iscArgs installer/setup.iss
