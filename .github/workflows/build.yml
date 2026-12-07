@@ -1,0 +1,118 @@
+name: build
+
+# Upload DaftarcheTelefon_DepoYazd_Source.zip to the ROOT of the repository (this file must live at
+# .github/workflows/build.yml). The workflow extracts it, builds the x86 / .NET 3.5 program, runs the tests, checks
+# XP compatibility, and publishes Setup.exe, Portable.zip and the source ZIP as workflow artifacts.
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      APP_VERSION: '1.0.0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 1) Find and extract the source ZIP
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Path . -Filter 'DaftarcheTelefon_DepoYazd_Source*.zip' -File | Select-Object -First 1
+          if (-not $zip) { $zip = Get-ChildItem -Path . -Filter '*.zip' -File | Where-Object { $_.Name -like '*Source*' } | Select-Object -First 1 }
+          New-Item -ItemType Directory -Force -Path work | Out-Null
+          if ($zip) {
+            Write-Host "Source ZIP: $($zip.Name)"
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath work -Force
+            # tolerate a ZIP that has one extra top-level folder
+            $items = Get-ChildItem work
+            if (($items.Count -eq 1) -and $items[0].PSIsContainer -and -not (Test-Path 'work/src')) {
+              $inner = $items[0].FullName
+              Get-ChildItem $inner | Move-Item -Destination work -Force
+              Remove-Item $inner -Recurse -Force
+            }
+          } elseif (Test-Path 'src') {
+            Write-Host 'No source ZIP found: using the files committed in the repository.'
+            Copy-Item -Path src, assets, installer, tools, docs, README_FA.md -Destination work -Recurse -Force
+          } else { throw 'No DaftarcheTelefon_DepoYazd_Source.zip in the repository root and no src folder.' }
+          if (-not (Test-Path 'work/src/DepoPhonebook.App/DepoPhonebook.App.csproj')) { throw 'Unexpected ZIP layout: src/DepoPhonebook.App is missing.' }
+          if ($zip) { Copy-Item $zip.FullName 'DaftarcheTelefon_DepoYazd_Source.zip' -Force -ErrorAction SilentlyContinue }
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: 2) Tools for the compatibility checks
+        shell: pwsh
+        run: python -m pip install --quiet pefile dnfile
+
+      - name: 3) System.Data.SQLite for Windows XP (first version that passes the XP check)
+        shell: pwsh
+        working-directory: work
+        run: ./tools/fetch-sqlite.ps1 -Out sqlite-xp
+
+      - name: 4) Build (x86, .NET Framework 3.5 reference assemblies, C# 3)
+        shell: pwsh
+        working-directory: work
+        run: dotnet build src/DepoPhonebook.App/DepoPhonebook.App.csproj -c Release -o out/app
+
+      - name: 5) Automated tests (real System.Data.SQLite on Windows)
+        shell: pwsh
+        working-directory: work
+        run: |
+          dotnet run --project src/DepoPhonebook.Tests/DepoPhonebook.Tests.csproj -c Release 2>&1 | Tee-Object -FilePath test-report.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Automated tests failed - see test-report.txt' }
+
+      - name: 6) Stage files (installer + portable)
+        shell: pwsh
+        working-directory: work
+        run: |
+          New-Item -ItemType Directory -Force -Path stage, dist | Out-Null
+          Get-ChildItem out/app -Exclude '*.pdb','*.xml' | Copy-Item -Destination stage -Recurse -Force
+          Copy-Item sqlite-xp/* stage -Recurse -Force
+          Copy-Item README_FA.md stage -Force
+          if (Test-Path docs) { New-Item -ItemType Directory -Force -Path stage/docs | Out-Null; Copy-Item docs/* stage/docs -Recurse -Force }
+          # portable: own folder, marker file makes the data live next to the program
+          $p = 'portable/DaftarcheTelefon_DepoYazd_Portable'
+          New-Item -ItemType Directory -Force -Path $p | Out-Null
+          Copy-Item stage/* $p -Recurse -Force
+          Set-Content -Path "$p/portable.flag" -Value 'portable' -Encoding ASCII
+          Compress-Archive -Path 'portable/DaftarcheTelefon_DepoYazd_Portable' -DestinationPath 'dist/DaftarcheTelefon_DepoYazd_Portable.zip' -Force
+
+      - name: 7) Windows XP / .NET 3.5 static compatibility check of everything shipped
+        shell: pwsh
+        working-directory: work
+        run: |
+          python tools/check_xp_compat.py stage --report dist/xp-compat-report.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Static XP check found problems - see dist/xp-compat-report.txt' }
+
+      - name: 8) Installer (Inno Setup 5.6.1, Unicode)
+        shell: pwsh
+        working-directory: work
+        run: |
+          choco install innosetup --version=5.6.1 -y --no-progress
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 5\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw 'ISCC.exe not found' }
+          & $iscc "/DStageDir=$((Resolve-Path stage).Path)" "/DAppVersion=$env:APP_VERSION" installer/setup.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
+          python tools/check_xp_compat.py dist/DaftarcheTelefon_DepoYazd_Setup.exe --report dist/xp-compat-setup-report.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Setup.exe failed the static XP check' }
+
+      - name: 9) Source ZIP, reports, build info
+        shell: pwsh
+        working-directory: work
+        run: |
+          Copy-Item test-report.txt dist -Force
+          Copy-Item sqlite-xp/sqlite-version.txt dist -Force
+          # source ZIP with the project files directly in the archive root (no extra folder)
+          $items = Get-ChildItem -Path . -Force | Where-Object { $_.Name -in 'src','installer','assets','docs','tools','.github','README_FA.md','.gitignore' }
+          Compress-Archive -Path $items.FullName -DestinationPath 'dist/DaftarcheTelefon_DepoYazd_Source.zip' -Force
+          $info = @("Built $(Get-Date -Format s)", "Commit $env:GITHUB_SHA", "dotnet $(dotnet --version)", (Get-Content sqlite-xp/sqlite-version.txt))
+          Get-FileHash dist/*.zip, dist/*.exe -Algorithm SHA256 | ForEach-Object { $info += "$($_.Hash)  $(Split-Path $_.Path -Leaf)" }
+          $info | Set-Content dist/build-info.txt -Encoding UTF8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DaftarcheTelefon_DepoYazd
+          path: work/dist/*
+          if-no-files-found: error
